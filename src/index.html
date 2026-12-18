@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zephyr Heizplatte</title>
+<style>
+  body { font-family: sans-serif; max-width: 600px; margin: 1em auto; padding: 0 1em; }
+  #temp { font-size: 3em; font-weight: bold; }
+  #heat { padding: 0.2em 0.6em; border-radius: 4px; color: white; background: gray; }
+  #heat.on { background: #d33; }
+  input { width: 5em; }
+  canvas { width: 100%; height: 250px; border: 1px solid #ccc; }
+</style>
+</head>
+<body>
+<h1>Zephyr Heizplatte</h1>
+
+<p><span id="temp">--.- °C</span> &nbsp; Heizplatte: <span id="heat">AUS</span></p>
+
+<p>
+  Unten <input id="lower" type="number" step="0.5"> °C &nbsp;
+  Oben <input id="upper" type="number" step="0.5"> °C &nbsp;
+  <button onclick="save()">Speichern</button>
+  <span id="msg"></span>
+</p>
+
+<canvas id="chart" width="600" height="250"></canvas>
+<p><small>Verlauf der letzten 4 Minuten, blau = Schwellwerte</small></p>
+
+<script>
+// Werte kommen vom ESP32 in 0,1 °C (235 = 23,5 °C)
+let firstLoad = true;
+
+async function update() {
+  const d = await (await fetch('/data')).json();
+
+  document.getElementById('temp').textContent = (d.temp / 10).toFixed(1) + ' °C';
+  const heat = document.getElementById('heat');
+  heat.textContent = d.heating ? 'AN' : 'AUS';
+  heat.className = d.heating ? 'on' : '';
+
+  if (firstLoad) { // Eingabefelder nur einmal fuellen, sonst ueberschreibt es die Eingabe
+    document.getElementById('lower').value = d.lower / 10;
+    document.getElementById('upper').value = d.upper / 10;
+    firstLoad = false;
+  }
+  draw(d);
+}
+
+async function save() {
+  const lower = Math.round(document.getElementById('lower').value * 10);
+  const upper = Math.round(document.getElementById('upper').value * 10);
+  const r = await fetch('/set', { method: 'POST', body: `lower=${lower}&upper=${upper}` });
+  document.getElementById('msg').textContent = await r.text();
+}
+
+function draw(d) {
+  const c = document.getElementById('chart'), g = c.getContext('2d');
+  const all = d.history.concat([d.lower, d.upper]);
+  const min = Math.min(...all) - 10, max = Math.max(...all) + 10; // 1 °C Rand
+  const y = v => c.height - (v - min) / (max - min) * c.height;
+  const x = i => i / 119 * c.width; // 120 Werte im Verlauf
+
+  g.clearRect(0, 0, c.width, c.height);
+
+  // Schwellwerte als blaue Linien
+  g.strokeStyle = 'blue';
+  for (const v of [d.lower, d.upper]) {
+    g.beginPath(); g.moveTo(0, y(v)); g.lineTo(c.width, y(v)); g.stroke();
+  }
+
+  // Temperaturverlauf
+  g.strokeStyle = 'red'; g.lineWidth = 2; g.beginPath();
+  d.history.forEach((v, i) => i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v)));
+  g.stroke(); g.lineWidth = 1;
+
+  // Achsenbeschriftung
+  g.fillStyle = 'black';
+  g.fillText((max / 10).toFixed(1) + ' °C', 4, 12);
+  g.fillText((min / 10).toFixed(1) + ' °C', 4, c.height - 4);
+}
+
+update();
+setInterval(update, 2000);
+</script>
+</body>
+</html>

@@ -1,8 +1,13 @@
 # RTO1-example: Zephyr auf dem ESP32-DevKitC
 
 Beispielprojekt zur RTOS-Präsentation: Zephyr RTOS auf dem ESP32-DevKitC liest einen
-DS18B20-Temperatursensor über 1-Wire aus und gibt die Temperatur alle 2 Sekunden
-auf der seriellen Konsole aus.
+DS18B20-Temperatursensor über 1-Wire aus und regelt damit eine Heizplatte (Zweipunktregelung).
+Der ESP32 öffnet ein eigenes WLAN mit einer Webseite: Sie zeigt Temperatur und Verlauf, und dort
+werden die beiden Schwellwerte eingestellt.
+
+- Temperatur unter dem **unteren** Schwellwert: Heizplatte AN
+- Heizplatte bleibt an, bis der **obere** Schwellwert erreicht ist, dann AUS
+- Demo: Die Heizplatte ist nur eine Konsolenausgabe plus die LED an **GPIO 2 (D2)**
 
 ## 1. Systempakete installieren
 
@@ -87,6 +92,9 @@ Aufbau einer Zephyr-Anwendung ([Application Development](https://docs.zephyrproj
 - **4,7-kOhm-Pull-up** zwischen DQ und 3V3
   ([Binding zephyr,w1-gpio](https://github.com/zephyrproject-rtos/zephyr/blob/main/dts/bindings/w1/zephyr,w1-gpio.yaml))
 
+LED für die Heizplatte: Board-LED an **GPIO 2 (D2)**, oder eine LED mit Vorwiderstand
+(ca. 330 Ohm) zwischen GPIO 2 und GND.
+
 ## 6. Bauen, flashen, Ausgabe ansehen
 
 Im Ordner `zephyrproject/`, venv aktiv
@@ -101,8 +109,67 @@ west espressif monitor
 Erwartete Ausgabe im Monitor:
 
 ```
-Temp: 23.812500
+WLAN "Zephyr-Heizung" (Passwort zephyr1234), Webseite: http://192.168.4.1
+Temp: 23.8 C  [20.0 .. 25.0]  Heizplatte: AUS
 ```
+
+Dann mit Handy oder Laptop ins WLAN **Zephyr-Heizung** (Passwort `zephyr1234`) gehen und
+**http://192.168.4.1** öffnen. Neue Schwellwerte erscheinen im Monitor als `Neue Schwellwerte: ...`.
+
+## 7. Aufbau der Software (Threads und Kommunikation)
+
+| Datei | Inhalt |
+|---|---|
+| `src/main.c` | Regel-Thread: Sensor lesen, Heizplatte schalten |
+| `src/web.c` | Sende-Thread, Webserver, WLAN-Access-Point |
+| `src/shared.h` | gemeinsame Daten beider Seiten |
+| `src/index.html` | Webseite (wird beim Bauen gepackt und ins Programm eingebaut) |
+| `sections-rom.ld` | Speicherbereich für die Adressen des Webservers |
+
+```
+ k_timer (alle 2 s)
+      | k_sem_give
+      v
+ +---------------+  k_msgq (Messungen)  +--------------+  schreibt   +---------------+
+ | Regel-Thread  | -------------------> | Sende-Thread | ----------> |    shared     |
+ | Prio 5        |                      | Prio 7       |  Verlauf    |  (k_mutex)    |
+ | Sensor + LED  |                      +--------------+             |               |
+ |               | <-------------- liest Schwellwerte ---------------|  Schwellwerte |
+ +---------------+                                                   |  Temperatur   |
+                                                                     |  Verlauf      |
+ Browser <--> HTTP-Server-Thread (Zephyr, kooperativ) <------------> |               |
+              GET /data: lesen, POST /set: Schwellwerte schreiben    +---------------+
+```
+
+| Thread | Priorität | Aufgabe |
+|---|---|---|
+| HTTP-Server, Netzwerk-RX (Zephyr) | kooperativ (negativ) | Webseite ausliefern, Pakete empfangen |
+| `main` | 0 | startet WLAN + Webserver, endet dann |
+| `control_thread` | 5 | alle 2 s messen und regeln |
+| `send_thread` | 7 | Messungen aus der Queue holen, Verlauf füllen |
+| Idle | niedrigste | läuft, wenn nichts zu tun ist |
+
+Kleinere Zahl = wichtiger. Negative Prioritäten sind **kooperativ**: Diese Threads werden nicht
+unterbrochen, bis sie selbst warten. Positive Prioritäten sind **präemptiv**: Wird ein wichtigerer
+Thread bereit, verdrängt er sofort den laufenden.
+
+Die Kernel-Objekte im Code:
+
+- **Semaphore** `tick_sem`: Der Timer gibt sie alle 2 s, der Regel-Thread wartet darauf. So läuft die
+  Messung in einem festen Takt, auch wenn eine Messung mal länger dauert.
+- **Message Queue** `measurement_queue`: Der Regel-Thread schickt jede Messung an den Sende-Thread.
+  Er nutzt `K_NO_WAIT`: Bei voller Queue geht ein Wert verloren, die Regelung wartet aber nie.
+- **Mutex** `shared_lock`: schützt die gemeinsamen Daten (Schwellwerte, Temperatur, Verlauf), auf
+  die Regel-Thread, Sende-Thread und HTTP-Server zugreifen.
+
+### Warum nur ein Kern?
+
+Der ESP32 hat zwei Kerne. Zephyr kann beide als ein System nutzen (SMP), aber der WLAN-Treiber
+des ESP32 unterstützt das nicht (`depends on !SMP` in `zephyr/drivers/wifi/esp32/Kconfig.esp32`:
+"Only supported in single core mode"). Die Alternative wäre AMP: zwei getrennte Zephyr-Programme
+(eines pro Kern), die über die IPM-Mailbox Daten austauschen (Vorlage:
+`zephyr/samples/drivers/ipm/ipm_esp32`). Für die Demo reicht ein Kern mit Threads und Prioritäten,
+denn das Regeln braucht nur wenige Millisekunden alle 2 Sekunden.
 
 ## Stolperfallen
 
@@ -110,3 +177,5 @@ Temp: 23.812500
   ([Application Development](https://docs.zephyrproject.org/latest/develop/application/index.html))
 - `build/` nicht ins Git (steht in `.gitignore`)
 - Kommt im Monitor nur "Lesefehler": Verdrahtung prüfen (Pinbelegung des Sensors, Pin IO4, Pull-up an 3V3)
+- Webseite lädt nicht: Das Handy verlässt manchmal WLANs ohne Internet. "Trotzdem verbinden" wählen
+  bzw. mobile Daten kurz ausschalten.
